@@ -40,6 +40,7 @@ const els = {
   stampStuck: document.getElementById('stamp-stuck'),
 
   cardCategory: document.getElementById('card-category'),
+  cardStatus: document.getElementById('card-status'),
   audioBtn: document.getElementById('audio-btn'),
   cardSentence: document.getElementById('card-sentence'),
   cardBack: document.getElementById('card-back'),
@@ -558,7 +559,11 @@ function renderActiveCard({ animateEntrance = false } = {}) {
   });
 
   // Populate active card (front highlight, vocab underlines, back translation & audio all sync to activeExample)
+  const isNewCard = !state.cards[current.id];
   els.cardCategory.textContent = getCategoryLabel(current.category);
+  els.cardStatus.textContent = isNewCard ? '新卡' : '複習';
+  els.cardStatus.classList.toggle('status-badge--new', isNewCard);
+  els.cardStatus.classList.toggle('status-badge--review', !isNewCard);
   renderHighlightedSentence(
     els.cardSentence,
     activeExample.en,

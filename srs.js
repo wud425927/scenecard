@@ -1,6 +1,7 @@
 export const INTERVALS = [1, 2, 4, 7, 15, 30];
 export const DAILY_BATCH_SIZE = 10;
 export const EXTRA_BATCH_SIZE = 5;
+export const MIN_NEW_RATIO = 0.4; // Reserve ~40% slots (4/10 daily, 2/5 extra) for unseen new cards when available
 
 // Strictly preserved SRS storage key — NEVER change to protect existing user progress
 export const STORAGE_KEY = 'scenecard_srs_v1';
@@ -378,10 +379,43 @@ function interleaveByCategory(phrases) {
 }
 
 /**
- * Build a batch of card IDs:
- * 1. Prioritize due cards (dueDate <= todayStr).
- * 2. Top up with unseen new cards (balanced across categories).
- * 3. For extra bonus batches only, if due + new < count, top up with soonest upcoming cards.
+ * Spread `newIds` evenly across `reviewIds` with slight per-bucket jitter
+ * so new cards and review cards feel naturally mixed rather than clumped.
+ */
+function mixReviewAndNew(reviewIds, newIds) {
+  const total = reviewIds.length + newIds.length;
+  if (reviewIds.length === 0) return [...newIds];
+  if (newIds.length === 0) return [...reviewIds];
+
+  const slots = new Array(total).fill(null);
+  const bucketSize = total / newIds.length;
+
+  for (let i = 0; i < newIds.length; i++) {
+    const start = Math.floor(i * bucketSize);
+    const end = Math.max(start, Math.floor((i + 1) * bucketSize) - 1);
+    const pos = start + Math.floor(Math.random() * (end - start + 1));
+    slots[pos] = newIds[i];
+  }
+
+  let rIdx = 0;
+  for (let i = 0; i < total; i++) {
+    if (slots[i] === null && rIdx < reviewIds.length) {
+      slots[i] = reviewIds[rIdx++];
+    }
+  }
+
+  return slots.filter(Boolean);
+}
+
+/**
+ * Build a balanced batch of card IDs:
+ * 1. If unseen new cards exist, reserve ~40% of slots (4/10 daily, 2/5 extra) for new cards
+ *    so daily progress always advances even when many review cards are due.
+ * 2. Fill remaining slots with the most urgent due cards (oldest dueDate first, then lowest step).
+ * 3. If due cards are fewer than their quota, top up remaining slots with more new cards.
+ * 4. Interleave review & new cards naturally so they aren't clumped back-to-back.
+ * 5. For extra bonus rounds (`allowAhead`), if due + unseen < count, top up with soonest upcoming cards
+ *    (preferring cards NOT already reviewed today).
  */
 export function buildBatch(
   state,
@@ -390,6 +424,8 @@ export function buildBatch(
   todayStr,
   { allowAhead = false, excludeIds = null } = {}
 ) {
+  if (count <= 0) return [];
+
   const due = [];
   const unseen = [];
   const upcoming = [];
@@ -406,7 +442,7 @@ export function buildBatch(
     }
   }
 
-  // Sort due cards: oldest due first, then lower step first (more fragile memories)
+  // Sort due cards strictly by urgency: oldest dueDate first, then lower step first
   due.sort((a, b) => {
     if (a.rec.dueDate !== b.rec.dueDate) {
       return a.rec.dueDate < b.rec.dueDate ? -1 : 1;
@@ -414,21 +450,28 @@ export function buildBatch(
     return a.rec.step - b.rec.step;
   });
 
-  const dueInterleaved = interleaveByCategory(due.map((d) => d.phrase));
   const unseenInterleaved = interleaveByCategory(unseen);
 
-  const selected = [];
-  for (const p of dueInterleaved) {
-    if (selected.length >= count) break;
-    selected.push(p.id);
-  }
-  for (const p of unseenInterleaved) {
-    if (selected.length >= count) break;
-    selected.push(p.id);
-  }
+  // Reserve new-card quota whenever unseen cards exist (4 of 10 daily, 2 of 5 extra)
+  const targetNewQuota =
+    count >= 5 ? Math.round(count * MIN_NEW_RATIO) : Math.floor(count * MIN_NEW_RATIO);
+  const reservedNew = Math.min(unseenInterleaved.length, targetNewQuota);
+  const maxDue = Math.max(0, count - reservedNew);
 
-  if (allowAhead && selected.length < count) {
-    // Prefer cards not already reviewed today, then soonest dueDate
+  // Pick the most urgent due cards up to maxDue, then balance their categories
+  const chosenDuePhrases = interleaveByCategory(
+    due.slice(0, maxDue).map((d) => d.phrase)
+  );
+  const chosenDueIds = chosenDuePhrases.map((p) => p.id);
+
+  // Fill remaining slots (reserved + any unused due slots) with unseen new cards
+  const neededNew = Math.max(0, count - chosenDueIds.length);
+  const chosenNewIds = unseenInterleaved.slice(0, neededNew).map((p) => p.id);
+
+  const mixed = mixReviewAndNew(chosenDueIds, chosenNewIds);
+
+  if (allowAhead && mixed.length < count) {
+    // Prefer cards NOT already reviewed today, then soonest dueDate
     upcoming.sort((a, b) => {
       const aToday = a.rec.lastReviewed === todayStr ? 1 : 0;
       const bToday = b.rec.lastReviewed === todayStr ? 1 : 0;
@@ -439,12 +482,12 @@ export function buildBatch(
       return a.rec.step - b.rec.step;
     });
     for (const item of upcoming) {
-      if (selected.length >= count) break;
-      selected.push(item.phrase.id);
+      if (mixed.length >= count) break;
+      mixed.push(item.phrase.id);
     }
   }
 
-  return selected;
+  return mixed;
 }
 
 /**
@@ -570,11 +613,32 @@ export function rebuildSessionForDeckSource(
 
 /**
  * Start an optional "+5 cards" extra round.
+ * Avoids repeating cards from the just-completed queue whenever other cards exist.
  */
 export function startExtraBatch(state, allPhrases, todayStr = getLocalDateStr()) {
-  const queue = buildBatch(state, allPhrases, EXTRA_BATCH_SIZE, todayStr, {
+  const prevQueue =
+    state.session && state.session.date === todayStr && Array.isArray(state.session.queue)
+      ? state.session.queue
+      : [];
+  const prevSet = new Set(prevQueue);
+
+  let queue = buildBatch(state, allPhrases, EXTRA_BATCH_SIZE, todayStr, {
     allowAhead: true,
+    excludeIds: prevSet.size > 0 ? prevSet : null,
   });
+
+  // Fallback only if deck is tiny and fewer than EXTRA_BATCH_SIZE cards exist outside prevQueue
+  if (queue.length < EXTRA_BATCH_SIZE && prevSet.size > 0) {
+    const exclude = new Set(queue);
+    const extraFill = buildBatch(
+      state,
+      allPhrases,
+      EXTRA_BATCH_SIZE - queue.length,
+      todayStr,
+      { allowAhead: true, excludeIds: exclude }
+    );
+    queue = [...queue, ...extraFill];
+  }
 
   const prevRounds =
     state.session && state.session.date === todayStr
