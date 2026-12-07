@@ -1417,7 +1417,7 @@ els.btnClearDeck.addEventListener('click', () => {
 // Export Progress JSON Backup
 els.btnExportProgress.addEventListener('click', () => {
   try {
-    const payload = buildBackupPayload(state, customDeck);
+    const payload = buildBackupPayload(state, customDeck, PHRASES);
     const json = JSON.stringify(payload, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);

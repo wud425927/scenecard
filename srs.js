@@ -1,7 +1,9 @@
 export const INTERVALS = [1, 2, 4, 7, 15, 30];
 export const DAILY_BATCH_SIZE = 10;
 export const EXTRA_BATCH_SIZE = 5;
-export const MIN_NEW_RATIO = 0.4; // Reserve ~40% slots (4/10 daily, 2/5 extra) for unseen new cards when available
+export const MIN_NEW_RATIO = 0.4; // Normal pace (< 20 due): 4/10 daily, 2/5 extra
+export const BACKLOG_DUE_THRESHOLD = 20; // Trigger anti-backlog throttle when due >= 20
+export const BACKLOG_NEW_RATIO = 0.2; // Backlog pace (>= 20 due): 2/10 daily, 1/5 extra
 
 // Strictly preserved SRS storage key — NEVER change to protect existing user progress
 export const STORAGE_KEY = 'scenecard_srs_v1';
@@ -409,11 +411,13 @@ function mixReviewAndNew(reviewIds, newIds) {
 
 /**
  * Build a balanced batch of card IDs:
- * 1. If unseen new cards exist, reserve ~40% of slots (4/10 daily, 2/5 extra) for new cards
- *    so daily progress always advances even when many review cards are due.
- * 2. Fill remaining slots with the most urgent due cards (oldest dueDate first, then lowest step).
- * 3. If due cards are fewer than their quota, top up remaining slots with more new cards.
- * 4. Interleave review & new cards naturally so they aren't clumped back-to-back.
+ * 1. Count all pending due cards (`dueDate <= todayStr`) in the active deck:
+ *    - If due < 20: reserve 40% slots for new cards (6 review + 4 new for 10, 3 + 2 for 5).
+ *    - If due >= 20: throttle new-card quota to 20% (8 review + 2 new for 10, 4 + 1 for 5)
+ *      to steadily clear overdue review backlog while still introducing fresh phrases.
+ * 2. Pick due cards strictly in `dueDate` ascending (oldest overdue first) -> `step` ascending order.
+ * 3. If due cards are fewer than their quota, top up remaining slots with unseen new cards.
+ * 4. Sprinkle new cards evenly across the round while preserving strict due-card priority order.
  * 5. For extra bonus rounds (`allowAhead`), if due + unseen < count, top up with soonest upcoming cards
  *    (preferring cards NOT already reviewed today).
  */
@@ -426,13 +430,18 @@ export function buildBatch(
 ) {
   if (count <= 0) return [];
 
+  let totalDueInScope = 0;
   const due = [];
   const unseen = [];
   const upcoming = [];
 
   for (const phrase of allPhrases) {
-    if (excludeIds && excludeIds.has(phrase.id)) continue;
     const rec = state.cards[phrase.id];
+    if (rec && rec.dueDate <= todayStr) {
+      totalDueInScope += 1;
+    }
+    if (excludeIds && excludeIds.has(phrase.id)) continue;
+
     if (!rec) {
       unseen.push(phrase);
     } else if (rec.dueDate <= todayStr) {
@@ -442,27 +451,29 @@ export function buildBatch(
     }
   }
 
-  // Sort due cards strictly by urgency: oldest dueDate first, then lower step first
+  // Sort due cards strictly by urgency: oldest dueDate first -> lowest step -> deterministic id
   due.sort((a, b) => {
     if (a.rec.dueDate !== b.rec.dueDate) {
       return a.rec.dueDate < b.rec.dueDate ? -1 : 1;
     }
-    return a.rec.step - b.rec.step;
+    if (a.rec.step !== b.rec.step) {
+      return a.rec.step - b.rec.step;
+    }
+    return a.phrase.id < b.phrase.id ? -1 : a.phrase.id > b.phrase.id ? 1 : 0;
   });
 
   const unseenInterleaved = interleaveByCategory(unseen);
 
-  // Reserve new-card quota whenever unseen cards exist (4 of 10 daily, 2 of 5 extra)
+  // Dynamic anti-backlog new-card quota
+  const isBacklogHigh = totalDueInScope >= BACKLOG_DUE_THRESHOLD;
+  const activeNewRatio = isBacklogHigh ? BACKLOG_NEW_RATIO : MIN_NEW_RATIO;
   const targetNewQuota =
-    count >= 5 ? Math.round(count * MIN_NEW_RATIO) : Math.floor(count * MIN_NEW_RATIO);
+    count >= 5 ? Math.round(count * activeNewRatio) : Math.floor(count * activeNewRatio);
   const reservedNew = Math.min(unseenInterleaved.length, targetNewQuota);
   const maxDue = Math.max(0, count - reservedNew);
 
-  // Pick the most urgent due cards up to maxDue, then balance their categories
-  const chosenDuePhrases = interleaveByCategory(
-    due.slice(0, maxDue).map((d) => d.phrase)
-  );
-  const chosenDueIds = chosenDuePhrases.map((p) => p.id);
+  // Keep due cards in strict dueDate -> step order (no category reordering)
+  const chosenDueIds = due.slice(0, maxDue).map((d) => d.phrase.id);
 
   // Fill remaining slots (reserved + any unused due slots) with unseen new cards
   const neededNew = Math.max(0, count - chosenDueIds.length);
@@ -740,21 +751,62 @@ export function getExploredCount(state, activeDeckIds = null) {
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * Build a portable JSON backup object containing SRS state (and optional custom deck).
+ * Build a portable JSON backup object (schemaVersion 3):
+ * - Includes full normalized `builtinDeck` matching `customDeck` structure
+ * - Annotates each exported `srs.cards[id]` entry with a read-only `phrase` label
+ *   for human readability & external analysis (never mutates live state)
  */
-export function buildBackupPayload(state, customDeck = []) {
+export function buildBackupPayload(state, customDeck = [], builtinPhrases = []) {
+  const normalizedBuiltin = Array.isArray(builtinPhrases)
+    ? builtinPhrases.map(normalizeCard).filter(Boolean)
+    : [];
+  const normalizedCustom = Array.isArray(customDeck)
+    ? customDeck.map(normalizeCard).filter(Boolean)
+    : [];
+
+  const phraseLookup = new Map();
+  for (const card of normalizedBuiltin) {
+    phraseLookup.set(card.id, card.phrase);
+  }
+  for (const card of normalizedCustom) {
+    phraseLookup.set(card.id, card.phrase);
+  }
+
+  const exportedCards = {};
+  const sourceCards = state && state.cards && typeof state.cards === 'object' ? state.cards : {};
+  for (const [id, rec] of Object.entries(sourceCards)) {
+    if (!rec || typeof rec !== 'object') continue;
+    const entry = {
+      step: rec.step,
+      dueDate: rec.dueDate,
+      lastReviewed: rec.lastReviewed,
+      reviews: rec.reviews,
+    };
+    const phraseLabel = phraseLookup.get(id);
+    if (phraseLabel) {
+      entry.phrase = phraseLabel;
+    }
+    exportedCards[id] = entry;
+  }
+
   return {
     app: 'SceneCard',
-    schemaVersion: 2,
+    schemaVersion: 3,
     exportedAt: new Date().toISOString(),
-    srs: state,
-    customDeck: Array.isArray(customDeck) ? customDeck : [],
+    srs: {
+      cards: exportedCards,
+      session: state ? state.session : null,
+      prefs: state && state.prefs ? { ...state.prefs } : createEmptyState().prefs,
+    },
+    builtinDeck: normalizedBuiltin,
+    customDeck: normalizedCustom,
   };
 }
 
 /**
  * Validate and sanitize a backup JSON object before restoring.
- * Accepts both SceneCard v2 envelope ({ srs, customDeck }) and raw SRS state ({ cards, session, prefs }).
+ * Compatible with schemaVersion 1 (raw SRS), 2 ({ srs, customDeck }), and 3 ({ srs, builtinDeck, customDeck }).
+ * Strips read-only `phrase` fields from `srs.cards` and ignores `builtinDeck` to prevent duplicate custom cards.
  */
 export function parseBackupPayload(parsed) {
   if (!parsed || typeof parsed !== 'object') {

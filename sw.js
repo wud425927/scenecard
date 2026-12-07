@@ -1,4 +1,4 @@
-const CACHE_NAME = 'scenecard-pwa-v7';
+const CACHE_NAME = 'scenecard-pwa-v8';
 
 const APP_ASSETS = [
   './',
