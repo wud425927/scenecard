@@ -1,5 +1,6 @@
 import { PHRASES, CATEGORIES } from './data/phrases.js';
 import {
+  CLEARANCE_LOW_WATERMARK,
   buildActiveDeck,
   buildBackupPayload,
   createEmptyState,
@@ -19,6 +20,7 @@ import {
   saveExampleHistory,
   saveState,
   startExtraBatch,
+  syncClearanceMode,
   syncSessionWithDeck,
   validateImportedDeck,
 } from './srs.js';
@@ -71,6 +73,7 @@ const els = {
   exploredLabel: document.getElementById('explored-label'),
   exploredFill: document.getElementById('explored-fill'),
   deckBreakdown: document.getElementById('deck-breakdown'),
+  dueStatus: document.getElementById('due-status'),
   rateButtons: Array.from(document.querySelectorAll('.seg-btn[data-rate]')),
   sourceButtons: Array.from(document.querySelectorAll('.seg-btn[data-source]')),
   toggleVocabHints: document.getElementById('toggle-vocab-hints'),
@@ -653,6 +656,31 @@ function resetClearDeckConfirm() {
   els.btnClearDeck.textContent = `清除已匯入題庫（${customDeck.length} 張）`;
 }
 
+function renderDueStatus({ persistIfChanged = false } = {}) {
+  const { dueCount, clearanceMode, changed } = syncClearanceMode(
+    state,
+    allPhrases,
+    getLocalDateStr()
+  );
+  if (persistIfChanged && changed) {
+    saveState(state);
+  }
+
+  els.dueStatus.textContent = '';
+  if (clearanceMode) {
+    els.dueStatus.appendChild(document.createTextNode(`待複習：${dueCount} 張・`));
+    const tag = document.createElement('span');
+    tag.className = 'clearance-tag';
+    tag.textContent = '清倉中';
+    els.dueStatus.appendChild(tag);
+    els.dueStatus.appendChild(
+      document.createTextNode(`（降至 ${CLEARANCE_LOW_WATERMARK} 張自動恢復新卡）`)
+    );
+  } else {
+    els.dueStatus.textContent = `待複習：${dueCount} 張`;
+  }
+}
+
 function renderSettingsSheet() {
   const source = state.prefs.deckSource || 'all';
   const explored = getExploredCount(state, activeDeckIds);
@@ -679,6 +707,8 @@ function renderSettingsSheet() {
   } else {
     els.deckBreakdown.hidden = true;
   }
+
+  renderDueStatus({ persistIfChanged: true });
 
   if (customDeck.length > 0) {
     els.btnClearDeck.hidden = false;
@@ -740,8 +770,11 @@ function commitDecision(outcome) {
   els.nextCardGhost.style.transform = 'scale(1) translateY(0px)';
   els.nextCardGhost.style.opacity = '0.9';
 
-  reviewCurrentCard(state, outcome, getLocalDateStr());
+  const today = getLocalDateStr();
+  reviewCurrentCard(state, outcome, today);
+  syncClearanceMode(state, allPhrases, today);
   saveState(state);
+  renderDueStatus();
 
   setTimeout(() => {
     isAnimatingOut = false;
@@ -1520,9 +1553,12 @@ document.addEventListener('visibilitychange', () => {
     const today = getLocalDateStr();
     if (!state.session || state.session.date !== today) {
       ensureTodaySession(state, allPhrases, today);
+      syncClearanceMode(state, allPhrases, today);
       saveState(state);
       preparedExamples.clear();
       renderActiveCard({ animateEntrance: true });
+    } else {
+      renderDueStatus({ persistIfChanged: true });
     }
   }
 });
@@ -1581,6 +1617,9 @@ if ('serviceWorker' in navigator) {
 // Boot
 // =========================================================
 
-ensureTodaySession(state, allPhrases, getLocalDateStr());
+const bootToday = getLocalDateStr();
+ensureTodaySession(state, allPhrases, bootToday);
+syncClearanceMode(state, allPhrases, bootToday);
 saveState(state);
+renderDueStatus();
 renderActiveCard({ animateEntrance: false });

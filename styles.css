@@ -1025,6 +1025,19 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.sheet-due-status {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.clearance-tag {
+  color: var(--accent-gold);
+  font-weight: 600;
+}
+
 .sheet-btn-group {
   display: flex;
   flex-direction: column;

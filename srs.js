@@ -1,9 +1,9 @@
 export const INTERVALS = [1, 2, 4, 7, 15, 30];
 export const DAILY_BATCH_SIZE = 10;
 export const EXTRA_BATCH_SIZE = 5;
-export const MIN_NEW_RATIO = 0.4; // Normal pace (< 20 due): 4/10 daily, 2/5 extra
-export const BACKLOG_DUE_THRESHOLD = 20; // Trigger anti-backlog throttle when due >= 20
-export const BACKLOG_NEW_RATIO = 0.2; // Backlog pace (>= 20 due): 2/10 daily, 1/5 extra
+export const CLEARANCE_HIGH_WATERMARK = 25; // Turn ON clearance when due >= 25
+export const CLEARANCE_LOW_WATERMARK = 10; // Turn OFF clearance when due <= 10
+export const MEDIUM_DUE_THRESHOLD = 15; // Normal mode: 15..24 -> 8+2 (4+1); < 15 -> 7+3 (3+2)
 
 // Strictly preserved SRS storage key — NEVER change to protect existing user progress
 export const STORAGE_KEY = 'scenecard_srs_v1';
@@ -301,6 +301,23 @@ export function pickExampleForCard(card, exampleHistory) {
 // SRS State Persistence & Scheduling
 // =========================================================
 
+function createDefaultClearanceBySource() {
+  return {
+    all: false,
+    custom: false,
+    builtin: false,
+  };
+}
+
+function normalizeClearanceBySource(raw) {
+  const result = createDefaultClearanceBySource();
+  if (!raw || typeof raw !== 'object') return result;
+  for (const key of VALID_DECK_SOURCES) {
+    result[key] = Boolean(raw[key]);
+  }
+  return result;
+}
+
 /**
  * Create a fresh initial state object.
  */
@@ -308,6 +325,7 @@ export function createEmptyState() {
   return {
     cards: {},
     session: null,
+    clearanceBySource: createDefaultClearanceBySource(),
     prefs: {
       speechRate: 0.96,
       showVocabHints: true,
@@ -328,6 +346,7 @@ export function loadState(storage = window.localStorage) {
     return {
       cards: parsed.cards && typeof parsed.cards === 'object' ? parsed.cards : {},
       session: parsed.session && typeof parsed.session === 'object' ? parsed.session : null,
+      clearanceBySource: normalizeClearanceBySource(parsed.clearanceBySource),
       prefs: {
         speechRate:
           parsed.prefs && typeof parsed.prefs.speechRate === 'number'
@@ -410,12 +429,70 @@ function mixReviewAndNew(reviewIds, newIds) {
 }
 
 /**
- * Build a balanced batch of card IDs:
- * 1. Count all pending due cards (`dueDate <= todayStr`) in the active deck:
- *    - If due < 20: reserve 40% slots for new cards (6 review + 4 new for 10, 3 + 2 for 5).
- *    - If due >= 20: throttle new-card quota to 20% (8 review + 2 new for 10, 4 + 1 for 5)
- *      to steadily clear overdue review backlog while still introducing fresh phrases.
- * 2. Pick due cards strictly in `dueDate` ascending (oldest overdue first) -> `step` ascending order.
+ * Count due cards (`dueDate <= todayStr`) within the given active phrase list.
+ */
+export function countDueCards(state, allPhrases, todayStr = getLocalDateStr()) {
+  let dueCount = 0;
+  for (const phrase of allPhrases) {
+    const rec = state.cards[phrase.id];
+    if (rec && rec.dueDate <= todayStr) {
+      dueCount += 1;
+    }
+  }
+  return dueCount;
+}
+
+/**
+ * Evaluate and update hysteresis clearance mode for a deck source:
+ * - High watermark: due >= 25 -> turn ON clearanceMode
+ * - Low watermark:  due <= 10 -> turn OFF clearanceMode
+ * - Between 11..24: hold previous state (no oscillation)
+ */
+export function syncClearanceMode(
+  state,
+  allPhrases,
+  todayStr = getLocalDateStr(),
+  deckSource = null
+) {
+  const source = normalizeDeckSource(
+    deckSource !== null ? deckSource : state.prefs && state.prefs.deckSource
+  );
+  state.clearanceBySource = normalizeClearanceBySource(state.clearanceBySource);
+
+  const dueCount = countDueCards(state, allPhrases, todayStr);
+  const prev = Boolean(state.clearanceBySource[source]);
+
+  let next = prev;
+  if (dueCount >= CLEARANCE_HIGH_WATERMARK) {
+    next = true;
+  } else if (dueCount <= CLEARANCE_LOW_WATERMARK) {
+    next = false;
+  }
+
+  state.clearanceBySource[source] = next;
+  return { source, dueCount, clearanceMode: next, changed: next !== prev };
+}
+
+function getTargetNewQuota(count, totalDueInScope, clearanceMode) {
+  if (count <= 0 || clearanceMode) return 0;
+  if (totalDueInScope >= MEDIUM_DUE_THRESHOLD) {
+    if (count === DAILY_BATCH_SIZE) return 2;
+    if (count === EXTRA_BATCH_SIZE) return 1;
+    return count >= 5 ? Math.round(count * 0.2) : 0;
+  }
+  if (count === DAILY_BATCH_SIZE) return 3;
+  if (count === EXTRA_BATCH_SIZE) return 2;
+  return count >= 5 ? Math.round(count * 0.3) : Math.floor(count * 0.3);
+}
+
+/**
+ * Build a balanced batch of card IDs using hysteresis clearance brake:
+ * 1. Update clearanceMode for the active deckSource based on pending due count:
+ *    - Clearance ON (triggered at >= 25, held until <= 10): 10 review + 0 new (extra: 5 + 0).
+ *      If due cards are fewer than count, remaining slots fill with unseen new cards.
+ *    - Clearance OFF, due 15..24: 8 review + 2 new (extra: 4 + 1).
+ *    - Clearance OFF, due < 15:  7 review + 3 new (extra: 3 + 2).
+ * 2. Pick due cards strictly in `dueDate` ascending (oldest overdue first) -> `step` ascending -> `id`.
  * 3. If due cards are fewer than their quota, top up remaining slots with unseen new cards.
  * 4. Sprinkle new cards evenly across the round while preserving strict due-card priority order.
  * 5. For extra bonus rounds (`allowAhead`), if due + unseen < count, top up with soonest upcoming cards
@@ -426,21 +503,24 @@ export function buildBatch(
   allPhrases,
   count,
   todayStr,
-  { allowAhead = false, excludeIds = null } = {}
+  { allowAhead = false, excludeIds = null, deckSource = null } = {}
 ) {
   if (count <= 0) return [];
 
-  let totalDueInScope = 0;
+  const { dueCount: totalDueInScope, clearanceMode } = syncClearanceMode(
+    state,
+    allPhrases,
+    todayStr,
+    deckSource
+  );
+
   const due = [];
   const unseen = [];
   const upcoming = [];
 
   for (const phrase of allPhrases) {
-    const rec = state.cards[phrase.id];
-    if (rec && rec.dueDate <= todayStr) {
-      totalDueInScope += 1;
-    }
     if (excludeIds && excludeIds.has(phrase.id)) continue;
+    const rec = state.cards[phrase.id];
 
     if (!rec) {
       unseen.push(phrase);
@@ -464,15 +544,11 @@ export function buildBatch(
 
   const unseenInterleaved = interleaveByCategory(unseen);
 
-  // Dynamic anti-backlog new-card quota
-  const isBacklogHigh = totalDueInScope >= BACKLOG_DUE_THRESHOLD;
-  const activeNewRatio = isBacklogHigh ? BACKLOG_NEW_RATIO : MIN_NEW_RATIO;
-  const targetNewQuota =
-    count >= 5 ? Math.round(count * activeNewRatio) : Math.floor(count * activeNewRatio);
+  const targetNewQuota = getTargetNewQuota(count, totalDueInScope, clearanceMode);
   const reservedNew = Math.min(unseenInterleaved.length, targetNewQuota);
   const maxDue = Math.max(0, count - reservedNew);
 
-  // Keep due cards in strict dueDate -> step order (no category reordering)
+  // Keep due cards in strict dueDate -> step -> id order (no category reordering)
   const chosenDueIds = due.slice(0, maxDue).map((d) => d.phrase.id);
 
   // Fill remaining slots (reserved + any unused due slots) with unseen new cards
@@ -796,6 +872,7 @@ export function buildBackupPayload(state, customDeck = [], builtinPhrases = []) 
     srs: {
       cards: exportedCards,
       session: state ? state.session : null,
+      clearanceBySource: normalizeClearanceBySource(state && state.clearanceBySource),
       prefs: state && state.prefs ? { ...state.prefs } : createEmptyState().prefs,
     },
     builtinDeck: normalizedBuiltin,
@@ -843,6 +920,7 @@ export function parseBackupPayload(parsed) {
     cards: sanitizedCards,
     session:
       rawSrs.session && typeof rawSrs.session === 'object' ? rawSrs.session : null,
+    clearanceBySource: normalizeClearanceBySource(rawSrs.clearanceBySource),
     prefs: {
       speechRate:
         rawSrs.prefs && typeof rawSrs.prefs.speechRate === 'number'
